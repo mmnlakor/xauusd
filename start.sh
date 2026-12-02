@@ -36,11 +36,26 @@ if ! kill -0 "$XVFB_PID" 2>/dev/null; then
     exit 1
 fi
 
-notify "Step 2/5: preparing Wine (up to 3 minutes)"
-if ! timeout -k 10 180 wineboot -u >/tmp/wineboot.log 2>&1; then
-    notify "Wine preparation failed or timed out; trying to continue"
-    tail -n 30 /tmp/wineboot.log || true
+# Very high open-file limits are a known cause of programs hanging in containers.
+log "System: kernel $(uname -r), user $(id -u), CPUs $(nproc), open-file limit $(ulimit -n)"
+ulimit -n 4096 || log "Could not lower the open-file limit"
+log "Open-file limit now $(ulimit -n)"
+# Stop Wine from waiting on its optional .NET / browser component pop-ups.
+export WINEDLLOVERRIDES="mscoree,mshtml="
+
+notify "Step 2/5: testing Wine (up to 5 minutes)"
+log "Version: $(timeout 30 wine --version 2>&1 || echo 'no answer')"
+if ! WINEDEBUG=err+all timeout -k 10 300 wine cmd /c ver >/tmp/wine.log 2>&1; then
+    notify "Wine test failed. Send the deploy log."
+    log "--- Wine output (last 40 lines) ---"
+    tail -n 40 /tmp/wine.log || true
+    log "--- Processes (state and wait point) ---"
+    ps -eo pid,stat,pcpu,time,wchan:32,args | cut -c1-160 || true
+    wineserver -k || true
+    sleep 600
+    exit 1
 fi
+log "Wine works"
 
 log "Checking Windows Python"
 if ! timeout -k 10 120 wine 'C:\Python\python.exe' -c "import MetaTrader5, certifi; print('Python OK')"; then
