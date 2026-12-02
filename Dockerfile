@@ -1,4 +1,4 @@
-FROM debian:bookworm-slim
+FROM debian:trixie-slim
 
 # winehq-devel is used on purpose: Wine 11.0 (stable) makes MetaTrader 5 stop with
 # "A debugger has been found running in your system".
@@ -14,9 +14,10 @@ RUN dpkg --add-architecture i386 \
  && apt-get install -y --no-install-recommends ca-certificates curl gnupg unzip xvfb xauth procps \
  && mkdir -p /etc/apt/keyrings \
  && curl -fsSL https://dl.winehq.org/wine-builds/winehq.key -o /etc/apt/keyrings/winehq-archive.key \
- && curl -fsSL https://dl.winehq.org/wine-builds/debian/dists/bookworm/winehq-bookworm.sources -o /etc/apt/sources.list.d/winehq.sources \
+ && curl -fsSL https://dl.winehq.org/wine-builds/debian/dists/trixie/winehq-trixie.sources -o /etc/apt/sources.list.d/winehq.sources \
  && apt-get update \
  && apt-get install -y --install-recommends winehq-devel \
+ && wine --version \
  && rm -rf /var/lib/apt/lists/*
 
 # Windows Python (embeddable build) inside Wine
