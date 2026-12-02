@@ -32,6 +32,11 @@ RUN xvfb-run -a wine 'C:\Python\python.exe' -m pip install --no-cache-dir -r 'Z:
  && wineserver -w \
  && rm -f /tmp/py.zip /tmp/get-pip.py
 
+# Used to send screenshots of the virtual screen for troubleshooting
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends imagemagick \
+ && rm -rf /var/lib/apt/lists/*
+
 COPY app /app
 COPY start.sh /start.sh
 RUN sed -i 's/\r$//' /start.sh && chmod +x /start.sh
