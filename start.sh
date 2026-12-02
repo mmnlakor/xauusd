@@ -82,6 +82,11 @@ if [ -z "$(find_terminal)" ]; then
     notify "Step 3/5: installing MetaTrader 5 (up to 20 minutes)"
     # The installer needs the components that were switched off for the Wine test.
     unset WINEDLLOVERRIDES
+    # Remove the registered Windows debugger, another reported trigger of MT5's debugger check.
+    for key in 'HKLM\Software\Microsoft\Windows NT\CurrentVersion\AeDebug' \
+               'HKLM\Software\Wow6432Node\Microsoft\Windows NT\CurrentVersion\AeDebug'; do
+        timeout 60 wine reg delete "$key" /v Debugger /f >/dev/null 2>&1 || true
+    done
     log "Setting Windows version to Windows 10"
     timeout -k 10 120 wine winecfg -v=win10 >/tmp/winecfg.log 2>&1 || log "winecfg did not finish"
 
@@ -96,11 +101,11 @@ if [ -z "$(find_terminal)" ]; then
 
     curl -fsSL -m 300 "$SETUP_URL" -o /tmp/mt5setup.exe || { notify "MT5 download failed"; sleep 600; exit 1; }
     log "Installer downloaded: $(stat -c %s /tmp/mt5setup.exe) bytes"
-    WINEDEBUG=err+all wine /tmp/mt5setup.exe /auto >/tmp/mt5setup.log 2>&1 &
+    wine /tmp/mt5setup.exe /auto >/tmp/mt5setup.log 2>&1 &
     for n in $(seq 1 180); do
         [ -n "$(find_terminal)" ] && break
         if (( n % 12 == 0 )); then log "Still installing ($((n * 5)) seconds)"; fi
-        if (( n % 36 == 0 )); then screenshot "Installer after $((n * 5 / 60)) minutes"; fi
+        if (( n == 12 || n % 36 == 0 )); then screenshot "Installer after $((n * 5 / 60)) minutes"; fi
         sleep 5
     done
     if [ -z "$(find_terminal)" ]; then
