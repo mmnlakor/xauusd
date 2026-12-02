@@ -22,12 +22,21 @@ notify "Step 1/5: container started"
 : "${MT5_PASSWORD:?Set MT5_PASSWORD in Railway variables}"
 export MT5_SERVER="${MT5_SERVER:-Headway-Demo}"
 
-MT5_DIR="$WINEPREFIX/drive_c/Program Files/MetaTrader 5"
 SETUP_URL="${MT5_SETUP_URL:-https://download.mql5.com/cdn/web/metaquotes.software.corp/mt5/mt5setup.exe}"
+
+# Picture of the virtual screen, sent to Telegram, to show what the installer is doing.
+screenshot() {
+    import -window root /tmp/screen.png >/dev/null 2>&1 || { log "Screenshot failed"; return 0; }
+    if [ -n "${TELEGRAM_BOT_TOKEN:-}" ] && [ -n "${TELEGRAM_CHAT_ID:-}" ]; then
+        curl -fsS -m 30 -o /dev/null "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendPhoto" \
+            -F "chat_id=${TELEGRAM_CHAT_ID}" -F "photo=@/tmp/screen.png" --form-string "caption=$*" 2>/dev/null \
+            || log "Could not send screenshot"
+    fi
+}
 
 mkdir -p /data
 rm -f /tmp/.X99-lock
-Xvfb :99 -screen 0 1024x768x16 -nolisten tcp >/tmp/xvfb.log 2>&1 &
+Xvfb :99 -screen 0 1024x768x24 -nolisten tcp >/tmp/xvfb.log 2>&1 &
 XVFB_PID=$!
 sleep 3
 if ! kill -0 "$XVFB_PID" 2>/dev/null; then
@@ -64,26 +73,60 @@ if ! timeout -k 10 120 wine 'C:\Python\python.exe' -c "import MetaTrader5, certi
     exit 1
 fi
 
-if [ ! -f "$MT5_DIR/terminal64.exe" ]; then
-    notify "Step 3/5: installing MetaTrader 5 (up to 10 minutes)"
-    curl -fsSL -m 300 "$SETUP_URL" -o /tmp/mt5setup.exe || { notify "MT5 download failed"; sleep 60; exit 1; }
-    wine /tmp/mt5setup.exe /auto &
-    for n in $(seq 1 120); do
-        [ -f "$MT5_DIR/terminal64.exe" ] && break
+# A broker installer may use its own folder, so search for the terminal.
+find_terminal() {
+    find "$WINEPREFIX/drive_c/Program Files" -maxdepth 2 -iname terminal64.exe -print -quit 2>/dev/null || true
+}
+
+if [ -z "$(find_terminal)" ]; then
+    notify "Step 3/5: installing MetaTrader 5 (up to 20 minutes)"
+    # The installer needs the components that were switched off for the Wine test.
+    unset WINEDLLOVERRIDES
+    log "Setting Windows version to Windows 10"
+    timeout -k 10 120 wine winecfg -v=win10 >/tmp/winecfg.log 2>&1 || log "winecfg did not finish"
+
+    log "Installing Microsoft WebView2 (used by the MT5 installer and terminal)"
+    WEBVIEW_URL="https://msedge.sf.dl.delivery.mp.microsoft.com/filestreamingservice/files/c1336fd6-a2eb-4669-9b03-949fc70ace0e/MicrosoftEdgeWebview2Setup.exe"
+    if curl -fsSL -m 300 "$WEBVIEW_URL" -o /tmp/webview2.exe; then
+        timeout -k 10 360 wine /tmp/webview2.exe /silent /install >/tmp/webview2.log 2>&1 \
+            || log "WebView2 did not finish cleanly (exit $?); continuing"
+    else
+        log "WebView2 download failed; continuing"
+    fi
+
+    curl -fsSL -m 300 "$SETUP_URL" -o /tmp/mt5setup.exe || { notify "MT5 download failed"; sleep 600; exit 1; }
+    log "Installer downloaded: $(stat -c %s /tmp/mt5setup.exe) bytes"
+    WINEDEBUG=err+all wine /tmp/mt5setup.exe /auto >/tmp/mt5setup.log 2>&1 &
+    for n in $(seq 1 180); do
+        [ -n "$(find_terminal)" ] && break
         if (( n % 12 == 0 )); then log "Still installing ($((n * 5)) seconds)"; fi
+        if (( n % 36 == 0 )); then screenshot "Installer after $((n * 5 / 60)) minutes"; fi
         sleep 5
     done
-    if [ ! -f "$MT5_DIR/terminal64.exe" ]; then
-        notify "MT5 installation failed. Set MT5_SETUP_URL to your broker's MT5 installer."
-        sleep 60
+    if [ -z "$(find_terminal)" ]; then
+        notify "MT5 installation failed. Send the deploy log and the last screenshot."
+        screenshot "Installer at failure"
+        log "--- Installer output (last 30 lines) ---"
+        tail -n 30 /tmp/mt5setup.log | cut -c1-200 || true
+        log "--- Program folders ---"
+        ls "$WINEPREFIX/drive_c/Program Files" "$WINEPREFIX/drive_c/Program Files (x86)" || true
+        log "--- Windows processes ---"
+        ps -eo stat,pcpu,time,args | grep -i '\.exe' | grep -v grep | cut -c1-160 || true
+        wineserver -k || true
+        sleep 600
         exit 1
     fi
-    sleep 30
+    log "MetaTrader 5 files found; letting the installer finish"
+    sleep 60
     wineserver -k || true
     sleep 3
 else
     log "Step 3/5: MetaTrader 5 already installed"
 fi
+
+TERMINAL="$(find_terminal)"
+log "Terminal: $TERMINAL"
+export MT5_TERMINAL_PATH="C:\\Program Files\\$(basename "$(dirname "$TERMINAL")")\\terminal64.exe"
 
 # Terminal start-up file: log in and allow algorithmic trading.
 umask 077
@@ -91,9 +134,10 @@ printf '[Common]\r\nLogin=%s\r\nPassword=%s\r\nServer=%s\r\nNewsEnable=0\r\n[Exp
     "$MT5_LOGIN" "$MT5_PASSWORD" "$MT5_SERVER" > /tmp/start.ini
 
 notify "Step 4/5: starting the MT5 terminal"
-wine "$MT5_DIR/terminal64.exe" /portable '/config:Z:\tmp\start.ini' >/dev/null 2>&1 &
+wine "$TERMINAL" /portable '/config:Z:\tmp\start.ini' >/dev/null 2>&1 &
 sleep 40
 rm -f /tmp/start.ini
+screenshot "MT5 terminal started"
 
 notify "Step 5/5: starting the bot and logging in"
 exec wine 'C:\Python\python.exe' -u 'Z:\app\bot.py'
