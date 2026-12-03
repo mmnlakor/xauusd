@@ -102,10 +102,10 @@ class Bot:
             today = [d for d in deals if old * DAY <= d.time < (old + 1) * DAY]
             closed = [d for d in today if d.entry != self.broker.mt5.DEAL_ENTRY_IN]
             pnl = sum(d.profit + d.commission + d.swap + getattr(d, "fee", 0.0) for d in today)
-            self.tg.send(f"📊 Daily summary {stamp(old * DAY)[:10]}\n"
+            self.tg.broadcast(f"📊 Daily summary {stamp(old * DAY)[:10]}\n"
                          f"Orders placed: {self.state['orders']}\n"
-                         f"Closing deals: {len(closed)}\nRealised P/L: {pnl:.2f}\n"
-                         f"Balance: {self.broker.account().balance:.2f}")
+                         f"Closing deals: {len(closed)}\nRealised P/L: {pnl:.2f}",
+                              owner_extra=f"\nBalance: {self.broker.account().balance:.2f}")
         self.state.update(day=day, orders=0, loss_hit=False)
         self._save()
 
@@ -137,7 +137,7 @@ class Bot:
             direction = 1 if p.type == m.POSITION_TYPE_BUY else -1
             if direction != sig.direction and sig.id > opened:
                 self.broker.close(p)
-                self.tg.send(f"🔄 Opposite signal: closed {side(direction)} #{p.ticket}")
+                self.tg.broadcast(f"🔄 Opposite signal: closed {side(direction)} #{p.ticket}")
 
     def cancel_stale(self):
         live = self.engine.live_ids()
@@ -151,7 +151,7 @@ class Bot:
                 reason = "no longer valid (expired, TP1 reached first, or replaced)"
             if reason:
                 self.broker.cancel(o)
-                self.tg.send(f"⚪ Pending order #{o.ticket} cancelled: {reason}")
+                self.tg.broadcast(f"⚪ Pending order #{o.ticket} cancelled: {reason}")
 
     def break_even(self):
         """After a closed bar touches TP1, move the stop to the entry price.
@@ -175,13 +175,13 @@ class Bot:
             now_price = tick.bid if d == 1 else tick.ask
             if d * (now_price - p.price_open) <= 0:
                 self.broker.close(p)
-                self.tg.send(f"🛡️ TP1 was reached and price is back at entry: closed #{p.ticket}")
+                self.tg.broadcast(f"🛡️ TP1 was reached and price is back at entry: closed #{p.ticket}")
                 continue
             info = self.broker.symbol()
             if abs(now_price - p.price_open) <= info.trade_stops_level * info.point:
                 continue  # too close for the broker; retried on the next loop
             self.broker.set_stop(p, p.price_open)
-            self.tg.send(f"🛡️ TP1 reached: stop moved to break-even {p.price_open} (#{p.ticket})")
+            self.tg.broadcast(f"🛡️ TP1 reached: stop moved to break-even {p.price_open} (#{p.ticket})")
 
     def new_order(self):
         sig = self.engine.last_signal
@@ -232,7 +232,7 @@ class Bot:
             return
         self.state["orders"] += 1
         self._save()
-        self.tg.send(f"{'✅ Market order sent' if kind == 'market' else '🕓 Limit order placed'}: "
+        self.tg.broadcast(f"{'✅ Market order sent' if kind == 'market' else '🕓 Limit order placed'}: "
                      f"{side(sig.direction)} {self.cfg.lot} {self.cfg.symbol}\n"
                      f"Entry: {sig.entry}\nSL: {sig.sl}\nTP1: {sig.tp1}\nTP3 (final): {sig.tp3}")
 
@@ -249,28 +249,30 @@ class Bot:
                  if d.ticket not in seen]
         for d in fresh:
             if d.entry == m.DEAL_ENTRY_IN:
-                self.tg.send(f"🟢 Trade OPENED: {side(1 if d.type == m.DEAL_TYPE_BUY else -1)} "
+                self.tg.broadcast(f"🟢 Trade OPENED: {side(1 if d.type == m.DEAL_TYPE_BUY else -1)} "
                              f"{d.volume} {d.symbol} @ {d.price} (#{d.position_id})")
             else:
                 why = {m.DEAL_REASON_SL: "stop loss", m.DEAL_REASON_TP: "take profit"}.get(
                     d.reason, "closed")
                 net = d.profit + d.commission + d.swap + getattr(d, "fee", 0.0)
-                self.tg.send(f"🏁 Trade CLOSED ({why}): {d.volume} {d.symbol} @ {d.price}\n"
+                self.tg.broadcast(f"🏁 Trade CLOSED ({why}): {d.volume} {d.symbol} @ {d.price}\n"
                              f"P/L: {net:.2f}  (#{d.position_id})")
         if fresh:
             self.state["seen"] = [d.ticket for d in deals]
             self._save()
 
     # ---------------- commands ----------------
-    def command(self, cmd):
-        if cmd == "/pause":
+    def command(self, cmd, chat=None, owner=True):
+        if not owner and cmd in ("/pause", "/resume", "/closeall"):
+            self.tg.send("⛔ Only the owner can use that command.", chat)
+        elif cmd == "/pause":
             self.state["paused"] = True
             self._save()
-            self.tg.send("⏸ Paused. Pending orders will be cancelled; open trades keep SL/TP.")
+            self.tg.send("⏸ Paused. Pending orders will be cancelled; open trades keep SL/TP.", chat)
         elif cmd == "/resume":
             self.state["paused"] = False
             self._save()
-            self.tg.send("▶️ Resumed.")
+            self.tg.send("▶️ Resumed.", chat)
         elif cmd == "/closeall":
             self.state["paused"] = True
             self._save()
@@ -283,7 +285,8 @@ class Bot:
                     except BrokerError as e:
                         failed.append(f"#{item.ticket}: {e}")
             self.tg.send("⚠️ Close all, failures:\n" + "\n".join(failed) if failed else
-                         "🧹 All bot orders and positions closed. Bot paused; send /resume.")
+                         "🧹 All bot orders and positions closed. Bot paused; send /resume.",
+                         chat)
         elif cmd == "/status":
             acc = self.broker.account()
             lines = [f"{'PAUSED' if self.state['paused'] else 'RUNNING'} · {self.cfg.symbol} H1",
@@ -295,9 +298,10 @@ class Bot:
                       for p in self.broker.positions()]
             lines += [f"Pending #{o.ticket} @ {o.price_open} SL {o.sl} TP {o.tp}"
                       for o in self.broker.orders()]
-            self.tg.send("\n".join(lines))
+            self.tg.send("\n".join(lines), chat)
         else:
-            self.tg.send("Commands: /status /pause /resume /closeall")
+            self.tg.send("Commands: " + ("/status /pause /resume /closeall /id" if owner
+                                         else "/status /help /id"), chat)
 
     # ---------------- loop ----------------
     def step(self):
@@ -308,8 +312,8 @@ class Bot:
         self.update_bars()
         now = self.broker.tick().time
         self.roll_day(now)
-        for cmd in self.tg.commands():
-            self.command(cmd)
+        for cmd, chat, owner in self.tg.commands():
+            self.command(cmd, chat, owner)
         self.report_deals(now)
         self.check_daily_loss(now)
         # each action is isolated so one rejected request cannot block the others
@@ -336,7 +340,7 @@ def main():
     cfg = config.load()
     import MetaTrader5 as mt5
 
-    tg = Telegram(cfg.tg_token, cfg.tg_chat)
+    tg = Telegram(cfg.tg_token, cfg.tg_chat, cfg.tg_viewers, cfg.tg_groups)
     broker = Broker(mt5, cfg)
     bot = Bot(cfg, broker, tg)
     connected, failures = False, 0
@@ -366,4 +370,4 @@ def main():
 
 if __name__ == "__main__":
     main()
-        
+    
