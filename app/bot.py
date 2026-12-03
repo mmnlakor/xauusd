@@ -329,6 +329,8 @@ class Bot:
 
 
 def main():
+    # Wine's console defaults to cp1252, which cannot print the emoji used in alerts.
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     logging.basicConfig(level=logging.INFO, stream=sys.stdout,
                         format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     cfg = config.load()
@@ -364,4 +366,4 @@ def main():
 
 if __name__ == "__main__":
     main()
-                      
+        
