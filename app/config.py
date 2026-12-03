@@ -24,6 +24,8 @@ class Config:
     server_address: str
     tg_token: str
     tg_chat: str
+    tg_viewers: list
+    tg_groups: list
     symbol: str
     lot: float
     magic: int
@@ -39,6 +41,15 @@ class Config:
     terminal_path: str
 
 
+def _ids(name):
+    """Comma-separated Telegram IDs."""
+    ids = [x.strip() for x in _get(name, "").split(",") if x.strip()]
+    for x in ids:
+        if not x.lstrip("-").isdigit():
+            raise SystemExit(f"{name} must be numbers separated by commas, got: {x}")
+    return ids
+
+
 def load():
     login = _get("MT5_LOGIN", required=True)
     if not login.isdigit():
@@ -50,6 +61,8 @@ def load():
         server_address=_get("MT5_SERVER_ADDRESS", "mt5.demo.trade-hw.online"),
         tg_token=_get("TELEGRAM_BOT_TOKEN", required=True),
         tg_chat=_get("TELEGRAM_CHAT_ID", required=True),
+        tg_viewers=_ids("TELEGRAM_VIEWER_IDS"),
+        tg_groups=_ids("TELEGRAM_GROUP_IDS"),
         symbol=_get("SYMBOL", "XAUUSD"),
         lot=float(_get("LOT_SIZE", "0.01")),
         magic=int(_get("MAGIC", "7712025")),
@@ -65,3 +78,4 @@ def load():
         terminal_path=_get("MT5_TERMINAL_PATH",
                            r"C:\Program Files\MetaTrader 5\terminal64.exe"),
     )
+    
