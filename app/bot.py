@@ -6,6 +6,9 @@ import sys
 import time
 from datetime import datetime, timezone
 
+# The embedded Windows Python does not add the script's folder to the import path.
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
 import config
 from broker import Broker, BrokerError
 from strategy import DAY, Engine
@@ -361,3 +364,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+                      
