@@ -78,6 +78,13 @@ class Telegram:
                 self.offset = res[-1]["update_id"] + 1 if res else 0
                 return []
             res = self._call("getUpdates", {"offset": self.offset, "timeout": 0})["result"]
+        except urllib.error.HTTPError as e:
+            try:  # Telegram explains the error in the response body
+                why = json.load(e).get("description", e.reason)
+            except Exception:
+                why = e.reason
+            log.warning("Telegram poll failed: HTTP %s %s", e.code, why)
+            return []
         except Exception as e:
             log.warning("Telegram poll failed: %s", type(e).__name__)
             return []
@@ -102,4 +109,4 @@ class Telegram:
             if allowed_place and (is_owner or user in self.viewers):
                 out.append((cmd, chat, is_owner))
         return out
-                        
+            
