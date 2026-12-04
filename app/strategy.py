@@ -30,6 +30,22 @@ TP1_R, TP2_R, TP3_R = 1.0, 2.0, 3.0
 WARMUP_BARS = 50
 MAX_REPLAY = 450
 DAY = 86400
+WEEK = 7 * DAY
+
+# chart timeframe -> (bar seconds, higher timeframe seconds), as the indicator's
+# "Auto Paired HTF" setting pairs them
+TIMEFRAMES = {
+    "M1": (60, 900), "M3": (180, 1800), "M5": (300, 3600), "M15": (900, 14400),
+    "M30": (1800, DAY), "H1": (3600, DAY), "H2": (7200, WEEK), "H3": (10800, WEEK),
+    "H4": (14400, WEEK),
+}
+
+
+def htf_key(t, htf_sec):
+    """Identifies the higher-timeframe candle containing server time t."""
+    if htf_sec == WEEK:
+        return (t // DAY + 3) // 7  # weeks start on Monday (1970-01-01 was Thursday)
+    return t // htf_sec
 
 
 @dataclass
@@ -136,10 +152,11 @@ class Pending:
 
 
 class Engine:
-    def __init__(self, tick_size):
+    def __init__(self, tick_size, htf_sec=DAY):
         if tick_size <= 0:
             raise ValueError("tick_size must be positive")
         self.tick = tick_size
+        self.htf_sec = htf_sec
         self.bars = []
         self.atr = []          # ATR per bar, 0.0 while warming up
         self._tr_sum = 0.0
@@ -189,7 +206,8 @@ class Engine:
 
     def _htf(self, i, bt, st):
         b = self.bars[i]
-        new_htf = i > 0 and b.time // DAY != self.bars[i - 1].time // DAY
+        new_htf = i > 0 and (htf_key(b.time, self.htf_sec)
+                             != htf_key(self.bars[i - 1].time, self.htf_sec))
         if new_htf or self.cur is None:
             if self.cur is not None and self.htf_first_done:
                 self.htfs.append(self.cur)
@@ -381,3 +399,4 @@ class Engine:
     def live_ids(self):
         """Signal ids whose broker limit order is still allowed to exist."""
         return {x.id for x in (self.pending, self.trade) if x is not None}
+        
