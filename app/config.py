@@ -2,6 +2,8 @@
 import os
 from dataclasses import dataclass
 
+from strategy import TIMEFRAMES
+
 
 def _get(name, default=None, required=False):
     value = os.environ.get(name, "").strip()
@@ -26,7 +28,9 @@ class Config:
     tg_chat: str
     tg_viewers: list
     tg_groups: list
-    symbol: str
+    symbols: list          # [(symbol, lot), ...]
+    symbol: str            # the pair this settings object trades
+    timeframe: str
     lot: float
     magic: int
     max_open: int
@@ -50,10 +54,46 @@ def _ids(name):
     return ids
 
 
+def _timeframe():
+    value = _get("TIMEFRAME", "H1").upper()
+    if value not in TIMEFRAMES:
+        raise SystemExit(f"TIMEFRAME must be one of {', '.join(TIMEFRAMES)}; got: {value}")
+    return value
+
+
+MAX_SYMBOLS = 5
+
+
+def _symbols():
+    """SYMBOLS=XAUUSD:0.01,EURUSD:0.02  (a pair without ":lot" uses LOT_SIZE).
+    Without SYMBOLS, the single SYMBOL variable is used."""
+    default_lot = _get("LOT_SIZE", "0.01")
+    text = _get("SYMBOLS") or _get("SYMBOL", "XAUUSD")
+    out = []
+    for item in (x.strip() for x in text.split(",")):
+        if not item:
+            continue
+        name, _, lot = item.partition(":")
+        name = name.strip()
+        try:
+            value = float(lot.strip() or default_lot)
+        except ValueError:
+            raise SystemExit(f"Invalid lot size in SYMBOLS: {item}")
+        if not name or not 0 < value < float("inf"):
+            raise SystemExit(f"Invalid entry in SYMBOLS: {item}")
+        if name in (s for s, _ in out):
+            raise SystemExit(f"{name} is listed twice in SYMBOLS")
+        out.append((name, value))
+    if not 1 <= len(out) <= MAX_SYMBOLS:
+        raise SystemExit(f"SYMBOLS must list 1 to {MAX_SYMBOLS} pairs")
+    return out
+
+
 def load():
     login = _get("MT5_LOGIN", required=True)
     if not login.isdigit():
         raise SystemExit("MT5_LOGIN must contain digits only")
+    symbols = _symbols()
     return Config(
         login=int(login),
         password=_get("MT5_PASSWORD", required=True),
@@ -63,8 +103,10 @@ def load():
         tg_chat=_get("TELEGRAM_CHAT_ID", required=True),
         tg_viewers=_ids("TELEGRAM_VIEWER_IDS"),
         tg_groups=_ids("TELEGRAM_GROUP_IDS"),
-        symbol=_get("SYMBOL", "XAUUSD"),
-        lot=float(_get("LOT_SIZE", "0.01")),
+        symbols=symbols,
+        symbol=symbols[0][0],
+        timeframe=_timeframe(),
+        lot=symbols[0][1],
         magic=int(_get("MAGIC", "7712025")),
         max_open=int(_get("MAX_OPEN", "3")),
         max_orders_day=int(_get("MAX_ORDERS_PER_DAY", "10")),
