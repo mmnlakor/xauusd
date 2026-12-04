@@ -109,4 +109,4 @@ class Telegram:
             if allowed_place and (is_owner or user in self.viewers):
                 out.append((cmd, chat, is_owner))
         return out
-            
+                               
