@@ -42,13 +42,18 @@ class Broker:
             raise BrokerError("Terminal is logged in to a different account")
         if acc.trade_mode != m.ACCOUNT_TRADE_MODE_DEMO and not c.allow_live:
             raise SystemExit("This is not a demo account. Set ALLOW_LIVE=true to trade it.")
+        self.prepare()
+
+    def prepare(self):
+        """Make this pair available and check its lot size."""
+        m, c = self.mt5, self.cfg
         if not m.symbol_select(c.symbol, True):
-            names = [s.name for s in (m.symbols_get(group="*XAU*") or [])]
-            raise BrokerError(f"Symbol {c.symbol} not found. Gold symbols: {names}")
+            names = [s.name for s in (m.symbols_get(group=f"*{c.symbol[:3]}*") or [])]
+            raise BrokerError(f"Symbol {c.symbol} not found. Similar symbols: {names[:20]}")
         info = self.symbol()
         steps = c.lot / info.volume_step
         if c.lot < info.volume_min or c.lot > info.volume_max or abs(steps - round(steps)) > 1e-6:
-            raise SystemExit(f"LOT_SIZE {c.lot} invalid: min {info.volume_min}, "
+            raise SystemExit(f"{c.symbol} lot {c.lot} invalid: min {info.volume_min}, "
                              f"max {info.volume_max}, step {info.volume_step}")
 
     def check_alive(self):
@@ -65,11 +70,15 @@ class Broker:
         return self._need(self.mt5.symbol_info(self.cfg.symbol), "symbol_info")
 
     def tick(self):
-        return self._need(self.mt5.symbol_info_tick(self.cfg.symbol), "symbol_info_tick")
+        tick = self._need(self.mt5.symbol_info_tick(self.cfg.symbol), "symbol_info_tick")
+        if tick.bid <= 0 or tick.ask <= 0:
+            raise BrokerError(f"No price yet for {self.cfg.symbol}")
+        return tick
 
     def bars(self, start, count):
         rates = self._need(self.mt5.copy_rates_from_pos(
-            self.cfg.symbol, self.mt5.TIMEFRAME_H1, start, count), "copy_rates_from_pos")
+            self.cfg.symbol, getattr(self.mt5, "TIMEFRAME_" + self.cfg.timeframe),
+            start, count), "copy_rates_from_pos")
         return [Bar(int(r["time"]), float(r["open"]), float(r["high"]),
                     float(r["low"]), float(r["close"])) for r in rates]
 
@@ -95,7 +104,14 @@ class Broker:
             return True
         res = self._need(self.mt5.history_orders_get(int(since), int(until)),
                          "history_orders_get")
-        return any(o.comment == comment and o.magic == self.cfg.magic for o in res)
+        return any(o.comment == comment and o.magic == self.cfg.magic
+                   and o.symbol == self.cfg.symbol for o in res)
+
+    def unmanaged(self, symbols):
+        """This bot's open positions and orders on pairs that are no longer listed."""
+        items = list(self._need(self.mt5.positions_get(), "positions_get"))
+        items += list(self._need(self.mt5.orders_get(), "orders_get"))
+        return [x for x in items if x.magic == self.cfg.magic and x.symbol not in symbols]
 
     # ---------------- trading ----------------
     def _filling(self):
@@ -165,3 +181,4 @@ class Broker:
     def set_stop(self, position, sl):
         self._send({"action": self.mt5.TRADE_ACTION_SLTP, "symbol": position.symbol,
                     "position": position.ticket, "sl": self._price(sl), "tp": position.tp})
+        
