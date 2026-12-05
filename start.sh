@@ -145,4 +145,9 @@ rm -f /tmp/start.ini
 screenshot "MT5 terminal started"
 
 notify "Step 5/5: starting the bot and logging in"
-exec wine 'C:\Python\python.exe' -u 'Z:\app\bot.py'
+set +e
+wine 'C:\Python\python.exe' -u 'Z:\app\bot.py' 2>&1 | tee /data/bot.log
+RC=${PIPESTATUS[0]}
+notify "Bot exited with code $RC. Last lines: $(tail -n 15 /data/bot.log | tail -c 1500)"
+sleep 600
+exit "$RC"
