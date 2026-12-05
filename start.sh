@@ -143,6 +143,9 @@ wine "$TERMINAL" /portable '/config:Z:\tmp\start.ini' >/dev/null 2>&1 &
 sleep 40
 rm -f /tmp/start.ini
 screenshot "MT5 terminal started"
+log "Container /app listing: $(ls -la /app 2>&1 | tr '\n' ' ')"
+log "Container /app/app listing: $(ls -la /app/app 2>&1 | tr '\n' ' ')"
+wine 'C:\Python\python.exe' -u -c "import os; print('bot.py exists:', os.path.exists(r'Z:\app\bot.py'), flush=True)" 2>&1 | tee -a /data/bot.log
 
 notify "Step 5/5: starting the bot and logging in"
 set +e
