@@ -146,6 +146,7 @@ screenshot "MT5 terminal started"
 log "Container /app listing: $(ls -la /app 2>&1 | tr '\n' ' ')"
 log "Container /app/app listing: $(ls -la /app/app 2>&1 | tr '\n' ' ')"
 wine 'C:\Python\python.exe' -u -c "import os; print('bot.py exists:', os.path.exists(r'Z:\app\bot.py'), flush=True)" 2>&1 | tee -a /data/bot.log
+wine 'C:\Python\python.exe' -u -c "import sys; sys.path.insert(0, r'Z:\app'); import bot, config; print('import OK', flush=True); print('config OK', config.load().symbols, flush=True)" 2>&1 | tee -a /data/bot.log
 
 notify "Step 5/5: starting the bot and logging in"
 set +e
