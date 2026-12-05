@@ -1,402 +1,442 @@
-"""Python port of the signal and trade engine of
-"HTF Sweep CISD Setups [WillyAlgoTrader]" v1.7.1, with its DEFAULT settings.
+"""Python port of "Self-Aware Trend System [WillyAlgoTrader]" v1.17.3 with its
+DEFAULT inputs (Preset Auto), for trading decisions only.
 
-Only the parts that affect orders with default inputs are ported:
-sweep triggers, LTF pivot breaker, "Breaker Close" limit entry, structure stop
-at the sweep extreme, 1R/2R/3R targets, break-even after TP1, order expiry,
-reversal on opposite signal. Drawings, dashboard and disabled filters are omitted.
+Ported: Trend Quality Index (efficiency, ATR balance, structure, momentum),
+adaptive bands (smoothed multipliers, asymmetric bands, ratchet with width
+relaxation), trend flips, character-flip, pivot stop with ATR buffer and cap,
+1R/2R/3R targets, break-even after TP1, flip exit, timeout, trend re-entry.
 
-Pure Python: no MetaTrader dependency. Feed closed bars in time order.
-Bar times are broker server time in epoch seconds.
+Left out because they are off by default or do not change orders: dashboard,
+drawings, alerts, score and grade filters, dynamic TP, self-learning, legacy ER
+band modulation, efficiency-weighted ATR, next-bar-open entry, slippage and fees.
+
+Pure Python. Feed closed bars in time order. Bar times are broker server time in
+epoch seconds. Events returned by process():
+  {"kind": "entry",  "id", "bar_time", "direction", "entry", "sl", "tp", "reentry"}
+  {"kind": "exit",   "id", "reason": "flip" | "timeout", "bar_time"}   (close all parts)
+  {"kind": "closed", "id", "reason": "SL" | "BE" | "TP3" | "flip" | "timeout"}  (info)
 """
+import math
 from collections import namedtuple
-from dataclasses import dataclass, field
 
 Bar = namedtuple("Bar", "time open high low close")
-Signal = namedtuple("Signal", "id direction market entry sl tp1 tp2 tp3")
 
-# Indicator defaults
-PIVOT_LEN = 3
-MAX_WAIT = 36
-PRE_BARS = 30
-MAX_CTX_AGE = 120
-LIQ_LOOKBACK = 10
-PEND_EXPIRY = 60
-ATR_LEN = 14
-MIN_RISK_ATR = 0.25
-MAX_RISK_ATR = 3.0
-DISP_ATR = 0.5
-TP1_R, TP2_R, TP3_R = 1.0, 2.0, 3.0
-WARMUP_BARS = 50
-MAX_REPLAY = 450
+NAN = float("nan")
 DAY = 86400
-WEEK = 7 * DAY
+TIMEFRAMES = {"M1": 60, "M3": 180, "M5": 300, "M15": 900, "M30": 1800,
+              "H1": 3600, "H2": 7200, "H3": 10800, "H4": 14400}
 
-# chart timeframe -> (bar seconds, higher timeframe seconds), as the indicator's
-# "Auto Paired HTF" setting pairs them
-TIMEFRAMES = {
-    "M1": (60, 900), "M3": (180, 1800), "M5": (300, 3600), "M15": (900, 14400),
-    "M30": (1800, DAY), "H1": (3600, DAY), "H2": (7200, WEEK), "H3": (10800, WEEK),
-    "H4": (14400, WEEK),
+# Preset "Auto": charts up to 5 minutes use Scalping, up to 240 minutes Default.
+PRESETS = {
+    "Scalping": {"atr": 10, "base": 1.5, "er": 14, "rsi": 9, "sl": 1.0},
+    "Default": {"atr": 14, "base": 2.0, "er": 20, "rsi": 14, "sl": 1.5},
 }
 
-
-def htf_key(t, htf_sec):
-    """Identifies the higher-timeframe candle containing server time t."""
-    if htf_sec == WEEK:
-        return (t // DAY + 3) // 7  # weeks start on Monday (1970-01-01 was Thursday)
-    return t // htf_sec
-
-
-@dataclass
-class HtfBar:
-    h: float
-    l: float
-    b: int
-    hb: int
-    lb: int
-
-
-@dataclass
-class Liq:
-    p: float
-    b: int
-    idx: int
+ATR_BASE_LEN = 100        # Adaptive Engine: ATR baseline length
+STRUCT_LEN = 20           # Structure window
+MOM_LEN = 10              # Momentum persistence window
+PIVOT_LEN = 3             # Pivot strength (stop placement)
+PIVOT_MAX_AGE = 100       # Maximum pivot age (bars)
+W_ER, W_VOL, W_STRUCT, W_MOM = 0.35, 0.20, 0.25, 0.20   # TQI weights
+Q_STRENGTH, Q_CURVE = 0.4, 1.5                           # Quality Influence / curve
+MULT_SMOOTH = 0.15
+RATCHET_RELAX = 0.5
+ASYM_STRENGTH = 0.5
+TQI_MULT_FLOOR, TQI_MULT_RANGE = 0.6, 0.8
+ASYM_TIGHTEN_MAX, ASYM_WIDEN_MAX = 0.3, 0.4
+CHAR_MIN_AGE, CHAR_HIGH, CHAR_LOW = 5, 0.55, 0.25        # Character-flip
+SL_MAX_ATR = 4.0          # Max SL distance (xATR)
+TP_R = (1.0, 2.0, 3.0)    # TP1, TP2, TP3 in R
+MIN_RISK_TICKS = 2
+TRADE_MAX_AGE = 100       # Trade timeout (bars)
+REENTRY_LEN, REENTRY_COOLDOWN, MAX_REENTRIES = 10, 3, 1
+ALLOW_REENTRY = True      # chosen by the owner
+BREAKEVEN_AFTER_TP1 = True  # chosen by the owner
 
 
-@dataclass
-class Trig:
-    on: bool = False
-    lvl: float = 0.0
-    lvl_bar: int = 0
-    anchor: int = 0
-
-    def put(self, lvl, lvl_bar, anchor, direction):
-        if not self.on or (lvl < self.lvl if direction == 1 else lvl > self.lvl):
-            self.lvl, self.lvl_bar = lvl, lvl_bar
-        self.anchor = min(self.anchor, anchor) if self.on else anchor
-        self.on = True
+def preset_for(seconds):
+    return "Scalping" if seconds <= 300 else "Default"
 
 
-@dataclass
-class Ctx:
-    """Works in 'bullish space': for shorts all prices are negated."""
-    d: int
-    active: bool = False
-    trig_bar: int = 0
-    created_bar: int = 0
-    level: float = 0.0
-    anchor: int = 0
-    ext: float = None
-    ext_bar: int = None
-    brk: bool = False
-    brk_x_bar: int = None
-    br_bot: float = None
-    br_close: float = None
-    pivots: list = field(default_factory=list)  # (price, bar, low, close)
-
-    def add_pivot(self, p, b, lw, cl):
-        self.pivots.append((p, b, lw, cl))
-        if len(self.pivots) > 40:
-            self.pivots.pop(0)
-
-    def begin(self, level, anchor, bi):
-        self.active = True
-        self.trig_bar = self.created_bar = bi
-        self.level, self.anchor = level, anchor
-        self.ext = self.ext_bar = None
-        self.brk = False
-
-    def advance(self, bi, o, h, l, c, count, atr):
-        displaced = c - o >= DISP_ATR * atr
-        if count and (self.ext is None or l < self.ext):
-            self.ext, self.ext_bar = l, bi
-            self.brk = False
-        if not (count and self.ext_bar is not None and bi >= self.ext_bar):
-            return
-        if self.brk and c < self.br_bot:
-            self.brk = False
-        if not self.brk:
-            for price, pb, lw, cl in reversed(self.pivots):
-                if pb < self.ext_bar and pb + PIVOT_LEN <= bi:
-                    if c > price and displaced:
-                        self.brk = True
-                        self.brk_x_bar = bi
-                        self.br_bot = lw
-                        self.br_close = cl
-                    break
+def _nan(x):
+    return x != x
 
 
-@dataclass
-class Position:
-    id: int
-    d: int
-    entry: float
-    sl: float
-    tp1: float
-    tp3: float
-    bar: int
-    hit1: bool = False
+def _safe_div(num, den, fallback=0.0):
+    if den != 0 and not _nan(num) and not _nan(den):
+        return num / den
+    return fallback
 
 
-@dataclass
-class Pending:
-    id: int
-    d: int
-    entry: float
-    sl: float
-    tp1: float
-    tp2: float
-    tp3: float
-    bar: int
+def _clamp(v, lo, hi):
+    if _nan(v):
+        return NAN
+    return max(lo, min(hi, v))
+
+
+def _map_clamp(v, in_lo, in_hi, out_lo, out_hi):
+    t = _clamp(_safe_div(v - in_lo, in_hi - in_lo, 0.0), 0.0, 1.0)
+    return out_lo + t * (out_hi - out_lo)
+
+
+def _pmax(*xs):
+    return NAN if any(_nan(x) for x in xs) else max(xs)
+
+
+def _pmin(*xs):
+    return NAN if any(_nan(x) for x in xs) else min(xs)
+
+
+def _nz(x, fallback=0.0):
+    return fallback if _nan(x) else x
+
+
+def _half_away(x):
+    return math.copysign(math.floor(abs(x) + 0.5), x)
+
+
+def _round_tick(price, tick):
+    """Nearest tick, halves away from zero (Pine math.round_to_mintick)."""
+    return round(_half_away(price / tick) * tick, 10)
+
+
+def _down_tick(value, tick):
+    """Pine roundDownTick: exact ticks stay, others round toward zero-floor."""
+    t = value / tick
+    nearest = _half_away(t)
+    k = nearest if abs(t - nearest) < 1e-6 else math.floor(t)
+    return round(k * tick, 10)
+
+
+def _up_tick(value, tick):
+    t = value / tick
+    nearest = _half_away(t)
+    k = nearest if abs(t - nearest) < 1e-6 else math.ceil(t)
+    return round(k * tick, 10)
+
+
+class Trade:
+    def __init__(self, sid, side, entry, sl, tps, bar, reentry):
+        self.id = sid
+        self.side = side
+        self.entry = entry
+        self.sl = sl
+        self.tp1, self.tp2, self.tp3 = tps
+        self.bar = bar
+        self.reentry = reentry
+        self.hit1 = self.hit2 = self.hit3 = False
+        self.be = False
 
 
 class Engine:
-    def __init__(self, tick_size, htf_sec=DAY):
+    def __init__(self, tick_size, seconds=3600):
         if tick_size <= 0:
             raise ValueError("tick_size must be positive")
+        p = PRESETS[preset_for(seconds)]
         self.tick = tick_size
-        self.htf_sec = htf_sec
+        self.atr_len = p["atr"]
+        self.base_mult = p["base"]
+        self.er_len = p["er"]
+        self.sl_mult = p["sl"]
+        # Pine warmupBars: no signals before this bar index
+        self.warm = max(50, self.atr_len + ATR_BASE_LEN - 2, p["rsi"] + 1,
+                        self.er_len, MOM_LEN, STRUCT_LEN)
         self.bars = []
-        self.atr = []          # ATR per bar, 0.0 while warming up
+        self.atr = []
         self._tr_sum = 0.0
-        self.bull = Ctx(1)
-        self.bear = Ctx(-1)
-        self.htfs = []
-        self.cur = None
-        self.htf_first_done = False
-        self.htf_count = 0
-        self.liq_h = []
-        self.liq_l = []
-        self.b_prev_done = False
-        self.s_prev_done = False
+        self.act = []
+        self.pas = []
+        self.lower_core, self.upper_core = [], []
+        self.lower_band, self.upper_band = [], []
+        self.lower_aw, self.upper_aw = [], []
+        self.trend = []
+        self.trend_start = 0
+        self.reentries = 0
+        self.last_ph = None   # (price, bar index) of the latest confirmed pivot high
+        self.last_pl = None
         self.trade = None
-        self.pending = None
-        self.last_signal = None  # most recent accepted Signal
+        self.last_exit_bar = None
 
-    # ---------------- helpers ----------------
-    def _round(self, x):
-        n = int(abs(x) / self.tick + 0.5)
-        return round(n * self.tick * (1 if x >= 0 else -1), 10)
-
-    def _update_atr(self, i):
+    # ------------------------------------------------------------------ helpers
+    def _atr(self, i):
         b = self.bars[i]
         if i == 0:
             tr = b.high - b.low
         else:
             pc = self.bars[i - 1].close
             tr = max(b.high - b.low, abs(b.high - pc), abs(b.low - pc))
-        if i < ATR_LEN:
+        n = self.atr_len
+        if i < n:
             self._tr_sum += tr
-            self.atr.append(self._tr_sum / ATR_LEN if i == ATR_LEN - 1 else 0.0)
+            value = self._tr_sum / n if i == n - 1 else NAN
         else:
-            self.atr.append((self.atr[i - 1] * (ATR_LEN - 1) + tr) / ATR_LEN)
+            value = (self.atr[i - 1] * (n - 1) + tr) / n
+        self.atr.append(value)
+        return value
 
-    def _pivots(self, i):
-        p = i - PIVOT_LEN
-        if p - PIVOT_LEN < 0:
-            return
-        left = self.bars[p - PIVOT_LEN:p]
-        right = self.bars[p + 1:i + 1]
-        mid = self.bars[p]
-        if all(x.high <= mid.high for x in left) and all(x.high < mid.high for x in right):
-            self.bull.add_pivot(mid.high, p, mid.low, mid.close)
-        if all(x.low >= mid.low for x in left) and all(x.low > mid.low for x in right):
-            self.bear.add_pivot(-mid.low, p, -mid.high, -mid.close)
+    def _atr_baseline(self, i):
+        n = ATR_BASE_LEN
+        if i < n - 1:
+            return NAN
+        window = self.atr[i - n + 1:i + 1]
+        if any(_nan(x) for x in window):
+            return NAN
+        return sum(window) / n
 
-    def _htf(self, i, bt, st):
+    def _levels(self, i, direction, valid_low, valid_high):
         b = self.bars[i]
-        new_htf = i > 0 and (htf_key(b.time, self.htf_sec)
-                             != htf_key(self.bars[i - 1].time, self.htf_sec))
-        if new_htf or self.cur is None:
-            if self.cur is not None and self.htf_first_done:
-                self.htfs.append(self.cur)
-                del self.htfs[:-300]
-                self.htf_count += 1
-                self.liq_h.append(Liq(self.cur.h, self.cur.hb, self.htf_count))
-                self.liq_l.append(Liq(self.cur.l, self.cur.lb, self.htf_count))
-            if self.cur is not None:
-                self.htf_first_done = True
-            self.cur = HtfBar(b.high, b.low, i, i, i)
-            self.b_prev_done = self.s_prev_done = False
-        else:
-            if b.high > self.cur.h:
-                self.cur.h, self.cur.hb = b.high, i
-            if b.low < self.cur.l:
-                self.cur.l, self.cur.lb = b.low, i
-
-        if self.htfs:
-            p = self.htfs[-1]
-            if not self.b_prev_done and b.low < p.l:
-                bt.put(p.l, p.lb, i, 1)
-                self.b_prev_done = True
-            if not self.s_prev_done and b.high > p.h:
-                st.put(p.h, p.hb, i, -1)
-                self.s_prev_done = True
-
-        swept_l = self._scan(self.liq_l, b, False)
-        swept_h = self._scan(self.liq_h, b, True)
-        if swept_l:
-            bt.put(swept_l.p, swept_l.b, i, 1)
-        if swept_h:
-            st.put(swept_h.p, swept_h.b, i, -1)
-
-    def _scan(self, arr, b, is_high):
-        swept = None
-        for j in range(len(arr) - 1, -1, -1):
-            q = arr[j]
-            if self.htf_count - q.idx >= LIQ_LOOKBACK:
-                del arr[j]
-            elif (b.high > q.p) if is_high else (b.low < q.p):
-                if swept is None or ((q.p > swept.p) if is_high else (q.p < swept.p)):
-                    swept = q
-                del arr[j]
-        return swept
-
-    def _run_ctx(self, t, trig, i):
-        started = False
-        if trig.on:
-            lvl = t.d * trig.lvl
-            if not t.active:
-                t.begin(lvl, trig.anchor, i)
-                started = True
-            else:
-                t.trig_bar = i
-                if lvl < t.level:
-                    t.level = lvl
-        if t.active:
-            n = 0
-            if started:
-                n = max(0, min(max(i - t.anchor, 0) + PRE_BARS, MAX_REPLAY, i - 2))
-            for k in range(i - n, i + 1):
-                b = self.bars[k]
-                if t.d == 1:
-                    t.advance(k, b.open, b.high, b.low, b.close, k >= t.anchor, self.atr[k])
-                else:
-                    t.advance(k, -b.open, -b.low, -b.high, -b.close, k >= t.anchor, self.atr[k])
-        if t.active and (i - t.trig_bar > MAX_WAIT or i - t.created_bar > MAX_CTX_AGE):
-            t.active = False
-
-    # ---------------- trade management ----------------
-    def _manage(self, i):
-        b = self.bars[i]
-        tr = self.trade
-        if tr is None or i <= tr.bar:
-            return
-        d = tr.d
-        sl = tr.sl
-        sl_hit = b.low <= sl if d == 1 else b.high >= sl
-        tp1_hit = b.high >= tr.tp1 if d == 1 else b.low <= tr.tp1
-        tp3_hit = b.high >= tr.tp3 if d == 1 else b.low <= tr.tp3
-        gap_sl = b.open <= sl if d == 1 else b.open >= sl
-        sl_first = sl_hit and gap_sl            # "Optimistic" intrabar model
-        tp1_first = tp1_hit and not tr.hit1 and not sl_first
-        if tp1_first:
-            tr.hit1 = True
-            tr.sl = tr.entry                    # break-even, active from next bar
-        beyond = b.close <= sl if d == 1 else b.close >= sl
-        tp3_close = tp3_hit and not sl_first
-        sl_close = sl_hit and not tp3_close and (sl_first or not tp1_first or beyond)
-        if tp3_close or sl_close:
-            self.trade = None
-
-    def _pending(self, i):
-        p = self.pending
-        if p is None or self.trade is not None or i <= p.bar:
-            return
-        b = self.bars[i]
-        d = p.d
-        if i - p.bar > PEND_EXPIRY:
-            self.pending = None
-            return
-        touched = b.low <= p.entry if d == 1 else b.high >= p.entry
-        if touched:
-            fill = min(b.open, p.entry) if d == 1 else max(b.open, p.entry)
-            self.pending = None
-            gap_stop = d * (fill - p.sl) <= 0
-            stop_close = b.close <= p.sl if d == 1 else b.close >= p.sl
-            if not (gap_stop or stop_close):
-                self.trade = Position(p.id, d, fill, p.sl, p.tp1, p.tp3, i)
-        elif (b.high >= p.tp1 if d == 1 else b.low <= p.tp1):
-            self.pending = None
-
-    # ---------------- setup ----------------
-    def _try_setup(self, t, i):
-        if not t.active or i < WARMUP_BARS or not t.brk or t.ext is None:
-            return None
-        d = t.d
-        e, s = t.br_close, t.ext
-        b = self.bars[i]
-        close = d * b.close
-        # skip if price already returned to the entry after the breaker formed
-        back = min(i - t.brk_x_bar - 1, 400)
-        for k in range(1, back + 1):
-            x = self.bars[i - k]
-            if (x.low if d == 1 else -x.high) <= e:
-                return None
-        if not (e > s and close > s):
-            return None
-        market = close <= e
-        en = close if market else e
-        risk = en - s
+        tick = self.tick
         atr = self.atr[i]
-        if not (risk > 0 and close > s) or atr <= 0:
-            return None
-        if risk / atr < MIN_RISK_ATR or risk / atr > MAX_RISK_ATR:
-            return None
-        levels = [en, s, en + risk * TP1_R, en + risk * TP2_R, en + risk * TP3_R]
-        en, sl, tp1, tp2, tp3 = [d * self._round(d * v) for v in levels]
-        if not (sl < en < tp1 < tp2 < tp3):
-            return None
-        filled_opposite = bool(self.trade and self.trade.d == -d and self.trade.bar == i)
-        accepted = (not filled_opposite
-                    and not (self.trade and self.trade.d == d)
-                    and not (self.pending and self.pending.d == d))
-        t.active = False
-        sig = Signal(b.time, d, market, d * en, d * sl, d * tp1, d * tp2, d * tp3)
-        return sig if accepted else None
+        entry = _round_tick(b.close, tick)
+        buffer = self.sl_mult * atr
+        cap = max(SL_MAX_ATR, self.sl_mult) * atr
+        if direction == 1:
+            base = self.last_pl[0] if valid_low else b.low
+            raw = max(min(base - buffer, entry - buffer), entry - cap)
+            stop = _down_tick(raw, tick)
+        else:
+            base = self.last_ph[0] if valid_high else b.high
+            raw = min(max(base + buffer, entry + buffer), entry + cap)
+            stop = _up_tick(raw, tick)
+        risk = direction * (entry - stop)
+        d1 = max(tick, _down_tick(risk * TP_R[0], tick))
+        d2 = max(d1, _down_tick(risk * TP_R[1], tick))
+        d3 = max(d2, _down_tick(risk * TP_R[2], tick))
+        tps = tuple(_round_tick(entry + direction * d, tick) for d in (d1, d2, d3))
+        tol = tick * 1e-6
+        stop_live = direction * (b.close - stop) > tol
+        ok = (stop_live and risk >= MIN_RISK_TICKS * tick - tol
+              and direction * (tps[0] - entry) >= tick - tol)
+        return (entry, stop, tps) if ok else None
 
-    # ---------------- main entry ----------------
+    def _finish(self, i, t, reason, events):
+        self.trade = None
+        self.last_exit_bar = i
+        events.append({"kind": "closed", "id": t.id, "reason": reason})
+
+    def _settle(self, i, b, trend, events):
+        """Manage the open trade on closed bar i. Returns True if it closed."""
+        t = self.trade
+        if t is None or i <= t.bar:
+            return False
+        d = t.side
+
+        def touched(level):
+            return b.high >= level if d == 1 else b.low <= level
+
+        stop_hit = b.low <= t.sl if d == 1 else b.high >= t.sl
+        if stop_hit:
+            self._finish(i, t, "BE" if t.be else "SL", events)
+            return True
+        tp1_now = (not t.hit1) and touched(t.tp1)
+        if tp1_now:
+            t.hit1 = True
+        if (not t.hit2) and touched(t.tp2):
+            t.hit2 = True
+        if (not t.hit3) and touched(t.tp3):
+            t.hit3 = True
+            self._finish(i, t, "TP3", events)
+            return True
+        opposite = d != trend
+        if opposite or i - t.bar >= TRADE_MAX_AGE:
+            reason = "flip" if opposite else "timeout"
+            events.append({"kind": "exit", "id": t.id, "reason": reason, "bar_time": b.time})
+            self._finish(i, t, reason, events)
+            return True
+        if tp1_now and BREAKEVEN_AFTER_TP1:
+            t.sl = t.entry
+            t.be = True
+        return False
+
+    # ------------------------------------------------------------------ main
     def process(self, bar):
-        """Process one closed bar. Returns an accepted Signal or None."""
+        """Process one closed bar. Returns a list of events (see module doc)."""
         if self.bars and bar.time <= self.bars[-1].time:
             raise ValueError("bars must be strictly increasing in time")
         self.bars.append(bar)
         i = len(self.bars) - 1
-        self._update_atr(i)
-        self._pivots(i)
+        b = bar
+        close = b.close
+        bars = self.bars
+        events = []
 
-        bt, st = Trig(), Trig()
-        self._htf(i, bt, st)
-        self._run_ctx(self.bull, bt, i)
-        self._run_ctx(self.bear, st, i)
+        atr = self._atr(i)
+        base = self._atr_baseline(i)
+        vol_ratio = _safe_div(atr, base, 1.0)
 
-        self._manage(i)
-        self._pending(i)
+        # Efficiency ratio of the closing price
+        n = self.er_len
+        er = 0.0
+        if i >= n:
+            change = abs(close - bars[i - n].close)
+            volat = sum(abs(bars[j].close - bars[j - 1].close) for j in range(i - n + 1, i + 1))
+            er = _safe_div(change, volat, 0.0)
+        er = _clamp(er, 0.0, 1.0)
 
-        a = self._try_setup(self.bull, i)
-        b = self._try_setup(self.bear, i)
-        if a and b:            # "Skip both"
-            return None
-        sig = a or b
-        if sig is None:
-            return None
+        # ATR balance: best at normal to moderately high volatility
+        if vol_ratio < 1.0:
+            vol_bal = _map_clamp(vol_ratio, 0.5, 1.0, 0.0, 1.0)
+        else:
+            vol_bal = _map_clamp(vol_ratio, 1.3, 2.2, 1.0, 0.0)
 
-        if self.trade and self.trade.d == -sig.direction:
-            self.trade = None
-        if self.pending and self.pending.d == -sig.direction:
-            self.pending = None
-        if self.trade is None:
-            if sig.market:
-                self.trade = Position(sig.id, sig.direction, sig.entry, sig.sl,
-                                      sig.tp1, sig.tp3, i)
-            else:
-                self.pending = Pending(sig.id, sig.direction, sig.entry, sig.sl,
-                                       sig.tp1, sig.tp2, sig.tp3, i)
-        self.last_signal = sig
-        return sig
+        # Structure: where the close sits in the last STRUCT_LEN bars
+        pos = 0.5
+        if i >= STRUCT_LEN - 1:
+            window = bars[i - STRUCT_LEN + 1:i + 1]
+            hi = max(x.high for x in window)
+            lo = min(x.low for x in window)
+            pos = _safe_div(close - lo, hi - lo, 0.5)
+        struct = _clamp(abs(pos - 0.5) * 2.0, 0.0, 1.0)
 
-    def live_ids(self):
-        """Signal ids whose broker limit order is still allowed to exist."""
-        return {x.id for x in (self.pending, self.trade) if x is not None}
-        
+        # Momentum persistence: share of up / down closes in the window
+        up = down = 0
+        if i >= MOM_LEN - 1:
+            for j in range(max(1, i - MOM_LEN + 1), i + 1):
+                dlt = bars[j].close - bars[j - 1].close
+                if dlt > 0:
+                    up += 1
+                elif dlt < 0:
+                    down += 1
+        win = close - bars[i - MOM_LEN].close if i >= MOM_LEN else NAN
+        mom = up / MOM_LEN if win > 0 else (down / MOM_LEN if win < 0 else 0.0)
+
+        w_sum = W_ER + W_VOL + W_STRUCT + W_MOM
+        tqi = _clamp((er * W_ER + vol_bal * W_VOL + struct * W_STRUCT + mom * W_MOM) / w_sum,
+                     0.0, 1.0)
+
+        # Directional quality of the up and down side (used for character-flip)
+        dir_sum = W_ER + W_STRUCT + W_MOM
+        up_struct = _clamp(pos, 0.0, 1.0) * W_STRUCT + up / MOM_LEN * W_MOM
+        down_struct = _clamp(1.0 - pos, 0.0, 1.0) * W_STRUCT + down / MOM_LEN * W_MOM
+        net = close - bars[i - self.er_len].close if i >= self.er_len else NAN
+        up_q = _clamp(((er if net > 0 else 0.0) * W_ER + up_struct) / dir_sum, 0.0, 1.0)
+        down_q = _clamp(((er if net < 0 else 0.0) * W_ER + down_struct) / dir_sum, 0.0, 1.0)
+
+        # Adaptive multipliers
+        qdev = (1.0 - tqi) ** Q_CURVE
+        tqi_mult = 1.0 - Q_STRENGTH + Q_STRENGTH * (TQI_MULT_FLOOR + TQI_MULT_RANGE * qdev)
+        sym = self.base_mult * tqi_mult
+        act_raw = sym * (1.0 - ASYM_STRENGTH * tqi * ASYM_TIGHTEN_MAX)
+        pas_raw = sym * (1.0 + ASYM_STRENGTH * tqi * ASYM_WIDEN_MAX)
+        if i == 0:
+            act_m, pas_m = act_raw, pas_raw
+        else:
+            act_m = self.act[i - 1] * (1 - MULT_SMOOTH) + act_raw * MULT_SMOOTH
+            pas_m = self.pas[i - 1] * (1 - MULT_SMOOTH) + pas_raw * MULT_SMOOTH
+        self.act.append(act_m)
+        self.pas.append(pas_m)
+
+        # Adaptive SuperTrend with ratchet
+        prev = self.trend[i - 1] if i >= 1 else 1
+        lower_mult = act_m if prev == 1 else pas_m
+        upper_mult = pas_m if prev == 1 else act_m
+        lower_w = lower_mult * atr
+        upper_w = upper_mult * atr
+        lower_raw = close - lower_w
+        upper_raw = close + upper_w
+        lower_live = i >= 2 and self.trend[i - 1] == 1 and self.trend[i - 2] == 1
+        upper_live = i >= 2 and self.trend[i - 1] == -1 and self.trend[i - 2] == -1
+        if i >= 1:
+            pclose = bars[i - 1].close
+            pl_core, pu_core = self.lower_core[i - 1], self.upper_core[i - 1]
+            pl_band, pu_band = self.lower_band[i - 1], self.upper_band[i - 1]
+            lower_hold = (not _nan(pl_core)) and (not _nan(pl_band)) \
+                and pclose > pl_band and lower_raw <= pl_core
+            upper_hold = (not _nan(pu_core)) and (not _nan(pu_band)) \
+                and pclose < pu_band and upper_raw >= pu_core
+        else:
+            pl_core = pu_core = NAN
+            lower_hold = upper_hold = False
+        lower_core = pl_core if lower_hold else lower_raw
+        upper_core = pu_core if upper_hold else upper_raw
+        lower_aw = self.lower_aw[i - 1] if (lower_hold and lower_live) else lower_w
+        upper_aw = self.upper_aw[i - 1] if (upper_hold and upper_live) else upper_w
+        lower_relax = RATCHET_RELAX * max(0.0, _nz(lower_w - lower_aw)) if lower_live else 0.0
+        upper_relax = RATCHET_RELAX * max(0.0, _nz(upper_w - upper_aw)) if upper_live else 0.0
+        lower_band = _pmax(lower_raw, lower_core - lower_relax)
+        upper_band = _pmin(upper_raw, upper_core + upper_relax)
+        self.lower_core.append(lower_core)
+        self.upper_core.append(upper_core)
+        self.lower_aw.append(lower_aw)
+        self.upper_aw.append(upper_aw)
+        self.lower_band.append(lower_band)
+        self.upper_band.append(upper_band)
+
+        price_up = prev == -1 and i >= 1 and close > self.upper_band[i - 1]
+        price_down = prev == 1 and i >= 1 and close < self.lower_band[i - 1]
+
+        age = i - self.trend_start
+        trend_side = up_q if prev == 1 else down_q
+        counter_side = down_q if prev == 1 else up_q
+        base_ok = age >= CHAR_MIN_AGE and counter_side > CHAR_HIGH and trend_side < CHAR_LOW
+        char_down = base_ok and prev == 1 and i >= CHAR_MIN_AGE \
+            and close < bars[i - CHAR_MIN_AGE].close
+        char_up = base_ok and prev == -1 and i >= CHAR_MIN_AGE \
+            and close > bars[i - CHAR_MIN_AGE].close
+
+        if price_up or char_up:
+            trend = 1
+        elif price_down or char_down:
+            trend = -1
+        else:
+            trend = prev
+        self.trend.append(trend)
+        if trend != prev:
+            self.trend_start = i
+            self.reentries = 0
+        flip_up = trend == 1 and prev == -1
+        flip_down = trend == -1 and prev == 1
+
+        # Pivots: a bar is a pivot once PIVOT_LEN bars after it have formed
+        c_idx = i - PIVOT_LEN
+        if c_idx - PIVOT_LEN >= 0:
+            window = bars[c_idx - PIVOT_LEN:i + 1]
+            center = bars[c_idx]
+            if center.high >= max(x.high for x in window):
+                self.last_ph = (center.high, c_idx)
+            if center.low <= min(x.low for x in window):
+                self.last_pl = (center.low, c_idx)
+        valid_low = (self.last_pl is not None and i - self.last_pl[1] <= PIVOT_MAX_AGE
+                     and self.last_pl[0] < close)
+        valid_high = (self.last_ph is not None and i - self.last_ph[1] <= PIVOT_MAX_AGE
+                      and self.last_ph[0] > close)
+
+        warmed = i >= self.warm and not _nan(base) and atr > 0 and base > 0
+
+        # 1) Manage the open trade on this bar (its own stop/targets/flip/timeout)
+        closed_now = self._settle(i, b, trend, events)
+
+        # 2) New entries: flip signal, or trend re-entry
+        flip_any = flip_up or flip_down
+        re_ready = (ALLOW_REENTRY and warmed and self.trade is None and not closed_now
+                    and not flip_any and self.last_exit_bar is not None
+                    and self.last_exit_bar > self.trend_start
+                    and i - self.last_exit_bar >= REENTRY_COOLDOWN
+                    and self.reentries < MAX_REENTRIES)
+        if i >= REENTRY_LEN:
+            prior = bars[i - REENTRY_LEN:i]
+            re_high = max(x.high for x in prior)
+            re_low = min(x.low for x in prior)
+        else:
+            re_high = re_low = NAN
+        re_buy = re_ready and trend == 1 and close > re_high
+        re_sell = re_ready and trend == -1 and close < re_low
+
+        direction = 0
+        if (flip_up and warmed) or re_buy:
+            direction = 1
+        elif (flip_down and warmed) or re_sell:
+            direction = -1
+        if direction and self.trade is None:
+            is_re = re_buy or re_sell
+            levels = self._levels(i, direction, valid_low, valid_high)
+            if levels is not None:
+                entry, stop, tps = levels
+                self.trade = Trade(b.time, direction, entry, stop, tps, i, is_re)
+                if is_re:
+                    self.reentries += 1
+                events.append({"kind": "entry", "id": b.time, "bar_time": b.time,
+                               "direction": direction, "entry": entry, "sl": stop,
+                               "tp": tps, "reentry": is_re})
+        return events
+    
