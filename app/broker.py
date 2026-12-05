@@ -40,6 +40,9 @@ class Broker:
         acc = self._need(m.account_info(), "account_info")
         if acc.login != c.login:
             raise BrokerError("Terminal is logged in to a different account")
+        if acc.margin_mode != m.ACCOUNT_MARGIN_MODE_RETAIL_HEDGING:
+            raise SystemExit("This is not a hedging account. Each signal opens three "
+                             "positions on one pair, which needs a hedging account.")
         if acc.trade_mode != m.ACCOUNT_TRADE_MODE_DEMO and not c.allow_live:
             raise SystemExit("This is not a demo account. Set ALLOW_LIVE=true to trade it.")
         self.prepare()
@@ -133,34 +136,25 @@ class Broker:
     def _price(self, value):
         return round(value, self.symbol().digits)
 
-    def place(self, direction, entry, sl, tp, comment, market):
-        """Place the signal. Uses a limit order when the price allows it,
-        otherwise a market order. Returns 'market' or 'limit'."""
+    def place_market(self, direction, sl, tp, comment):
+        """Open one market position with its own take profit and the shared stop loss.
+        The volume is the pair's lot size; each signal sends one call per part."""
         m, info, tick = self.mt5, self.symbol(), self.tick()
         price = tick.ask if direction == 1 else tick.bid
-        exit_price = tick.bid if direction == 1 else tick.ask
-        if direction * (exit_price - sl) <= 0 or direction * (tp - price) <= 0:
+        if direction * (price - sl) <= 0 or direction * (tp - price) <= 0:
             raise BrokerError("Price already beyond stop or target; signal skipped")
-        # price at or through the entry: a limit would fill at once, so use market
-        use_market = market or direction * (price - entry) <= 0
-        request = {
-            "symbol": self.cfg.symbol, "volume": self.cfg.lot,
-            "sl": self._price(sl), "tp": self._price(tp),
-            "magic": self.cfg.magic, "comment": comment,
-            "type_time": m.ORDER_TIME_GTC,
-        }
-        if use_market:
-            request.update(action=m.TRADE_ACTION_DEAL, price=price,
-                           type=m.ORDER_TYPE_BUY if direction == 1 else m.ORDER_TYPE_SELL,
-                           deviation=self.cfg.deviation, type_filling=self._filling())
-        else:
-            if abs(price - entry) < info.trade_stops_level * info.point:
-                raise BrokerError("Entry too close to market for the broker; signal skipped")
-            request.update(action=m.TRADE_ACTION_PENDING, price=self._price(entry),
-                           type=m.ORDER_TYPE_BUY_LIMIT if direction == 1 else m.ORDER_TYPE_SELL_LIMIT,
-                           type_filling=m.ORDER_FILLING_RETURN)
-        self._send(request)
-        return "market" if use_market else "limit"
+        stops = info.trade_stops_level * info.point
+        if abs(price - sl) < stops or abs(tp - price) < stops:
+            raise BrokerError("Stop or target too close to the market for the broker")
+        self._send({
+            "action": m.TRADE_ACTION_DEAL, "symbol": self.cfg.symbol,
+            "volume": self.cfg.lot,
+            "type": m.ORDER_TYPE_BUY if direction == 1 else m.ORDER_TYPE_SELL,
+            "price": price, "sl": self._price(sl), "tp": self._price(tp),
+            "deviation": self.cfg.deviation, "magic": self.cfg.magic,
+            "comment": comment, "type_time": m.ORDER_TIME_GTC,
+            "type_filling": self._filling(),
+        })
 
     def cancel(self, order):
         self._send({"action": self.mt5.TRADE_ACTION_REMOVE, "order": order.ticket})
